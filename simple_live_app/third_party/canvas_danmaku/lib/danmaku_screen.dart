@@ -1,31 +1,19 @@
 import 'dart:math';
 
+import 'package:canvas_danmaku/danmaku_controller.dart';
+import 'package:canvas_danmaku/models/danmaku_content_item.dart';
+import 'package:canvas_danmaku/models/danmaku_item.dart';
+import 'package:canvas_danmaku/models/danmaku_option.dart';
+import 'package:canvas_danmaku/scroll_danmaku_painter.dart';
+import 'package:canvas_danmaku/special_danmaku_painter.dart';
+import 'package:canvas_danmaku/static_danmaku_painter.dart';
+import 'package:canvas_danmaku/utils/utils.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
-import 'danmaku_controller.dart';
-import 'models/danmaku_content_item.dart';
-import 'models/danmaku_item.dart';
-import 'models/danmaku_option.dart';
-import 'scroll_danmaku_painter.dart';
-import 'special_danmaku_painter.dart';
-import 'static_danmaku_painter.dart';
-import 'utils/utils.dart';
-
-/// 弹幕画布（性能改造版）。
-///
-/// 与上游 0.2.7 相比的关键差异：
-/// 1. 重绘由「限帧的 Ticker + ValueNotifier」驱动，
-///    不再用 repeat() 的 AnimationController 强行跟随屏幕刷新率。
-///    120Hz 屏上弹幕层原本每 8.3ms 就要全屏重绘一次，
-///    限制到 60fps 后光栅线程负载直接减半。
-/// 2. 每帧不再重建 widget 树（去掉了 AnimatedBuilder），
-///    只 markNeedsPaint，主线程开销显著下降。
-/// 3. 清理循环不再每 100ms 调一次 setState。
-/// 4. 弹幕位置改为绝对时间计算，掉帧不再导致跳变。
-class DanmakuScreen extends StatefulWidget {
-  /// 创建Screen后返回控制器
-  final Function(DanmakuController) createdController;
+class DanmakuScreen<T> extends StatefulWidget {
+  // 创建Screen后返回控制器
+  final ValueChanged<DanmakuController<T>> createdController;
   final DanmakuOption option;
 
   const DanmakuScreen({
@@ -35,58 +23,44 @@ class DanmakuScreen extends StatefulWidget {
   });
 
   @override
-  State<DanmakuScreen> createState() => _DanmakuScreenState();
+  State<DanmakuScreen<T>> createState() => _DanmakuScreenState<T>();
 }
 
-class _DanmakuScreenState extends State<DanmakuScreen>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
+    with SingleTickerProviderStateMixin {
   /// 视图宽度
   double _viewWidth = 0;
-
-  /// 弹幕控制器
-  late DanmakuController _controller;
+  double _viewHeight = 0;
+  double devicePixelRatio = 1;
 
   /// 弹幕配置
-  DanmakuOption _option = DanmakuOption();
+  late final ValueNotifier<DanmakuOption> _optionNotifier;
+  DanmakuOption get _option => _optionNotifier.value;
 
   /// 滚动弹幕
-  final List<DanmakuItem> _scrollDanmakuItems = [];
+  final _scrollDanmakuItems = <DanmakuItem<T>>[];
 
-  /// 顶部弹幕
-  final List<DanmakuItem> _topDanmakuItems = [];
-
-  /// 底部弹幕
-  final List<DanmakuItem> _bottomDanmakuItems = [];
+  /// 静态弹幕
+  final _staticDanmakuItems = ListValueNotifier(<DanmakuItem<T>>[]);
 
   /// 高级弹幕
-  final List<DanmakuItem> _specialDanmakuItems = [];
+  final _specialDanmakuItems = <DanmakuItem<T>>[];
 
   /// 弹幕高度
-  double _danmakuHeight = 0;
-  double _cachedFontSize = -1;
+  late double _danmakuHeight;
 
   /// 弹幕轨道数
-  int _trackCount = 0;
+  late int _trackCount;
 
   /// 弹幕轨道位置
-  final List<double> _trackYPositions = [];
+  late List<double> _trackYPositions;
 
-  final _random = Random();
-
-  /// 内部计时器
-  int get _tick => _stopwatch.elapsedMilliseconds;
-
-  final _stopwatch = Stopwatch();
-
-  /// 驱动滚动/高级弹幕重绘，值本身没有意义，变化即重绘
-  final ValueNotifier<int> _scrollFrame = ValueNotifier<int>(0);
-
-  /// 驱动顶部/底部弹幕重绘，只在条目增删时更新
-  final ValueNotifier<int> _staticFrame = ValueNotifier<int>(0);
+  late final _random = Random();
 
   late final Ticker _ticker;
-  int _lastFrameMs = 0;
-  int _minFrameIntervalMs = 16;
+  late final ValueNotifier<int> _tickNotifier;
+  late final ValueNotifier<double> _opacityNotifier;
+  late int _lastTick = 0;
 
   /// 运行状态
   bool _running = true;
@@ -94,349 +68,398 @@ class _DanmakuScreenState extends State<DanmakuScreen>
   @override
   void initState() {
     super.initState();
-    _option = widget.option;
-    _minFrameIntervalMs = _frameIntervalFor(_option.frameRate);
+    _optionNotifier = ValueNotifier(widget.option);
+    DmUtils.updateSelfSendPaint(_option.strokeWidth);
 
-    _controller = DanmakuController(
-      onAddDanmaku: addDanmaku,
-      onUpdateOption: updateOption,
-      onPause: pause,
-      onResume: resume,
-      onClear: clearDanmakus,
-    );
-    _controller.option = _option;
-    widget.createdController.call(_controller);
+    _danmakuHeight = _textPainter.height;
 
-    _stopwatch.start();
-    _ticker = createTicker(_onTick)..start();
-    _startCleanupLoop();
+    _ticker = createTicker(_tick);
+    _tickNotifier = ValueNotifier(0);
+    _opacityNotifier = ValueNotifier(_option.opacity);
+    _optionNotifier.addListener(_syncOpacity);
 
-    WidgetsBinding.instance.addObserver(this);
-  }
-
-  static int _frameIntervalFor(int fps) {
-    if (fps <= 0) return 0;
-    final v = (1000 / fps).floor();
-    return v < 1 ? 1 : v;
-  }
-
-  /// 每个 vsync 都会进来，但只有累计够一帧间隔才真正请求重绘
-  void _onTick(Duration _) {
-    if (!_running || !mounted) return;
-    // 没有任何滚动/高级弹幕时不做无效重绘
-    if (_scrollDanmakuItems.isEmpty && _specialDanmakuItems.isEmpty) return;
-    final now = _stopwatch.elapsedMilliseconds;
-    if (now - _lastFrameMs < _minFrameIntervalMs) return;
-    _lastFrameMs = now;
-    _scrollFrame.value = now;
+    widget.createdController(DanmakuController<T>(
+      addDanmaku: _addDanmaku,
+      updateOption: _updateOption,
+      pause: _pause,
+      resume: _resume,
+      clear: _clear,
+      getOption: () => _option,
+      isRunning: () => _running,
+      findDanmaku: findDanmaku,
+      findSingleDanmaku: findSingleDanmaku,
+      getViewWidth: () => _viewWidth,
+      getViewHeight: () => _viewHeight,
+      scrollDanmaku: _scrollDanmakuItems,
+      staticDanmaku: _staticDanmakuItems.value,
+      specialDanmaku: _specialDanmakuItems,
+    ));
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
-      pause();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+    if (devicePixelRatio != this.devicePixelRatio) {
+      this.devicePixelRatio = devicePixelRatio;
+      for (var item in _scrollDanmakuItems) {
+        item.dispose();
+      }
+      for (var item in _staticDanmakuItems.value) {
+        item.dispose();
+      }
+      for (var item in _specialDanmakuItems) {
+        item.dispose();
+      }
     }
   }
 
-  @override
-  void dispose() {
-    _running = false;
-    WidgetsBinding.instance.removeObserver(this);
-    _ticker.dispose();
-    _stopwatch.stop();
-    _scrollFrame.dispose();
-    _staticFrame.dispose();
-    super.dispose();
-  }
+  int _time = 0;
+  int _lastFrameAt = 0;
 
-  double _measureDanmakuHeight(double fontSize) {
-    if (_cachedFontSize == fontSize && _danmakuHeight > 0) {
-      return _danmakuHeight;
+  void _tick(Duration elapsed) {
+    final now = elapsed.inMilliseconds;
+    // 限帧：120Hz 屏上每个 vsync 都全屏重绘弹幕层是纯浪费，
+    // 2K 分辨率下光栅线程很容易被打满。默认压到 60fps。
+    final fps = _option.frameRate;
+    final minInterval = fps <= 0 ? 0 : (1000 / fps).floor();
+    // ticker restart 后 elapsed 归零，避免 _lastFrameAt 挡住后续帧
+    if (now < _lastFrameAt) _lastFrameAt = 0;
+    if (now - _lastFrameAt < minInterval) return;
+    _lastFrameAt = now;
+
+    _tickNotifier.value = now + _lastTick;
+    if (_time++ > 10) {
+      _time = 0;
+      _lazyTick(_tickNotifier.value);
     }
-    final tp = TextPainter(
-      text: TextSpan(text: '弹幕', style: TextStyle(fontSize: fontSize)),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    _cachedFontSize = fontSize;
-    _danmakuHeight = tp.height;
-    return _danmakuHeight;
   }
 
-  /// 添加弹幕
-  void addDanmaku(DanmakuContentItem content) {
-    if (!_running || !mounted) return;
-
-    if (content.type == DanmakuItemType.special) {
-      if (_option.hideSpecial) return;
-      (content as SpecialDanmakuContentItem).painterCache = TextPainter(
+  TextPainter get _textPainter => TextPainter(
         text: TextSpan(
-          text: content.text,
+          text: '弹幕',
           style: TextStyle(
-            color: content.color,
-            fontSize: content.fontSize,
-            fontWeight: FontWeight.values[_option.fontWeight],
-            shadows: content.hasStroke
-                ? [
-                    Shadow(
-                      color: Colors.black.withOpacity(
-                          content.alphaTween?.begin ?? content.color.opacity),
-                      blurRadius: 2,
-                    )
-                  ]
-                : null,
+            fontSize: _option.fontSize,
+            height: _option.lineHeight,
+            fontFamily: _option.fontFamily,
           ),
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      _specialDanmakuItems.add(DanmakuItem(
-        width: 0,
-        height: 0,
-        creationTime: _tick,
+
+  @override
+  void dispose() {
+    _running = false;
+    _ticker.dispose();
+    _clearDanmakus();
+    _tickNotifier.dispose();
+    _optionNotifier.removeListener(_syncOpacity);
+    _opacityNotifier.dispose();
+    _optionNotifier.dispose();
+    _staticDanmakuItems.dispose();
+    super.dispose();
+  }
+
+  void _handleAddDanmaku(
+    DanmakuContentItem<T> content,
+    bool Function(double, double) canAdd,
+  ) {
+    bool added = false;
+
+    final paragraph = DmUtils.generateParagraph(
+      content: content,
+      fontSize: _option.fontSize,
+      fontWeight: _option.fontWeight,
+      fontFamily: _option.fontFamily,
+    );
+
+    final danmakuWidth = (content.selfSend
+            ? paragraph.maxIntrinsicWidth + 4
+            : paragraph.maxIntrinsicWidth) +
+        _option.strokeWidth;
+    final danmakuHeight = paragraph.height + _option.strokeWidth;
+
+    DanmakuItem<T> getItem(double yPos) => DanmakuItem<T>(
+        yPosition: yPos,
+        xPosition: _viewWidth,
+        width: danmakuWidth,
+        height: danmakuHeight,
         content: content,
-        paragraph: null,
-        strokeParagraph: null,
-      ));
+        image: DmUtils.recordDanmakuImage(
+          contentParagraph: paragraph,
+          content: content,
+          fontSize: _option.fontSize,
+          fontWeight: _option.fontWeight,
+          strokeWidth: _option.strokeWidth,
+          devicePixelRatio: devicePixelRatio,
+          fontFamily: _option.fontFamily,
+        ));
+
+    for (var i = 0; i < _trackYPositions.length; i++) {
+      final yPosition = _trackYPositions[i];
+
+      if (added = canAdd(yPosition, danmakuWidth)) {
+        final item = getItem(yPosition);
+        if (content.type == DanmakuItemType.scroll) {
+          _scrollDanmakuItems.add(item);
+        } else {
+          if (_running) {
+            _staticDanmakuItems.add(item);
+          } else {
+            _staticDanmakuItems.value.add(item);
+          }
+        }
+        break;
+      }
+
+      if (content.type == DanmakuItemType.scroll &&
+          i == _trackYPositions.length - 1) {
+        if (content.selfSend) {
+          added = true;
+          _scrollDanmakuItems.add(getItem(_trackYPositions[0]));
+          break;
+        }
+
+        if (_option.massiveMode) {
+          added = true;
+          _scrollDanmakuItems.add(getItem(
+            _trackYPositions[_random.nextInt(_trackYPositions.length)],
+          ));
+          break;
+        }
+      }
+    }
+
+    paragraph.dispose();
+
+    if (_running && added) {
+      if (!_ticker.isActive) {
+        _ticker.start();
+      }
+    }
+  }
+
+  /// 添加弹幕
+  void _addDanmaku(DanmakuContentItem<T> content) {
+    if (!mounted) {
       return;
     }
 
-    // 提前创建 Paragraph 缓存，避免绘制时布局卡顿
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: content.text,
-        style: TextStyle(
-          fontSize: _option.fontSize,
-          fontWeight: FontWeight.values[_option.fontWeight],
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    final danmakuWidth = textPainter.width;
-    final danmakuHeight = textPainter.height;
-
-    final paragraph = Utils.generateParagraph(
-        content, danmakuWidth, _option.fontSize, _option.fontWeight);
-
-    final strokeParagraph = _option.showStroke
-        ? Utils.generateStrokeParagraph(
-            content, danmakuWidth, _option.fontSize, _option.fontWeight)
-        : null;
-
-    int idx = 1;
-    for (final yPosition in _trackYPositions) {
-      if (content.type == DanmakuItemType.scroll && !_option.hideScroll) {
-        if (_scrollCanAddToTrack(yPosition, danmakuWidth)) {
-          _scrollDanmakuItems.add(DanmakuItem(
-            yPosition: yPosition,
-            xPosition: _viewWidth,
-            width: danmakuWidth,
-            height: danmakuHeight,
-            creationTime: _tick,
-            content: content,
-            paragraph: paragraph,
-            strokeParagraph: strokeParagraph,
-          ));
-          break;
-        }
-
-        // 无法填充自己发送的弹幕时强制添加
-        if (content.selfSend && idx == _trackCount) {
-          _scrollDanmakuItems.add(DanmakuItem(
-            yPosition: _trackYPositions[0],
-            xPosition: _viewWidth,
-            width: danmakuWidth,
-            height: danmakuHeight,
-            creationTime: _tick,
-            content: content,
-            paragraph: paragraph,
-            strokeParagraph: strokeParagraph,
-          ));
-          break;
-        }
-
-        // 海量弹幕启用时随机挑轨叠加
-        if (_option.massiveMode && idx == _trackCount) {
-          final randomYPosition =
-              _trackYPositions[_random.nextInt(_trackYPositions.length)];
-          _scrollDanmakuItems.add(DanmakuItem(
-            yPosition: randomYPosition,
-            xPosition: _viewWidth,
-            width: danmakuWidth,
-            height: danmakuHeight,
-            creationTime: _tick,
-            content: content,
-            paragraph: paragraph,
-            strokeParagraph: strokeParagraph,
-          ));
-          break;
-        }
-      }
-
-      if (content.type == DanmakuItemType.top && !_option.hideTop) {
-        if (_topCanAddToTrack(yPosition)) {
-          _topDanmakuItems.add(DanmakuItem(
-            yPosition: yPosition,
-            xPosition: _viewWidth,
-            width: danmakuWidth,
-            height: danmakuHeight,
-            creationTime: _tick,
-            content: content,
-            paragraph: paragraph,
-            strokeParagraph: strokeParagraph,
-          ));
-          break;
-        }
-      }
-
-      if (content.type == DanmakuItemType.bottom && !_option.hideBottom) {
-        if (_bottomCanAddToTrack(yPosition)) {
-          _bottomDanmakuItems.add(DanmakuItem(
-            yPosition: yPosition,
-            xPosition: _viewWidth,
-            width: danmakuWidth,
-            height: danmakuHeight,
-            creationTime: _tick,
-            content: content,
-            paragraph: paragraph,
-            strokeParagraph: strokeParagraph,
-          ));
-          break;
-        }
-      }
-      idx++;
-    }
-
     switch (content.type) {
-      case DanmakuItemType.top:
-      case DanmakuItemType.bottom:
-        _staticFrame.value++;
-        break;
       case DanmakuItemType.scroll:
+        if (_option.hideScroll) return;
+        _handleAddDanmaku(content, _scrollCanAddToTrack);
+        break;
+      case DanmakuItemType.top:
+        if (_option.hideTop) return;
+        _handleAddDanmaku(
+          content,
+          (yPosition, danmakuWidth) {
+            return _topCanAddToTrack(yPosition);
+          },
+        );
+        break;
+      case DanmakuItemType.bottom:
+        if (_option.hideBottom) return;
+        _handleAddDanmaku(
+          content,
+          (yPosition, danmakuWidth) {
+            if (_option.safeArea && yPosition <= _danmakuHeight) {
+              return false;
+            }
+            return _bottomCanAddToTrack(yPosition);
+          },
+        );
+        break;
       case DanmakuItemType.special:
-        // Ticker 一直在跑，下一帧就会绘制
+        if (_option.hideSpecial) return;
+        _specialDanmakuItems.add(
+          DanmakuItem<T>(
+              width: 0,
+              height: 0,
+              content: content,
+              image: DmUtils.recordSpecialDanmakuImg(
+                content: content as SpecialDanmakuContentItem,
+                fontWeight: _option.fontWeight,
+                strokeWidth: _option.strokeWidth,
+                devicePixelRatio: devicePixelRatio,
+                fontFamily: _option.fontFamily,
+              )),
+        );
+        if (_running) {
+          if (!_ticker.isActive) {
+            _ticker.start();
+          }
+        }
         break;
     }
   }
 
   /// 暂停
-  void pause() {
-    if (!mounted || !_running) return;
+  void _pause() {
+    if (!mounted) return;
     _running = false;
-    _ticker.stop();
-    _stopwatch.stop();
+    if (_ticker.isActive) {
+      _lastTick = _tickNotifier.value;
+      _ticker.stop();
+    }
   }
 
   /// 恢复
-  void resume() {
-    if (!mounted || _running) return;
+  void _resume() {
+    if (!mounted) return;
     _running = true;
-    _stopwatch.start();
-    _lastFrameMs = 0;
-    _ticker.start();
-    _scrollFrame.value++;
-    _staticFrame.value++;
-  }
-
-  /// 更新弹幕设置
-  void updateOption(DanmakuOption option) {
-    // 注意：上游这里判断反了（option.hideScroll && !_option.hideScroll 时清空），
-    // 保持原行为以免影响既有表现。
-    if (option.hideScroll && !_option.hideScroll) {
-      _scrollDanmakuItems.clear();
+    if (!_ticker.isActive) {
+      _ticker.start();
     }
-    if (option.hideTop && !_option.hideTop) {
-      _topDanmakuItems.clear();
-    }
-    if (option.hideBottom && !_option.hideBottom) {
-      _bottomDanmakuItems.clear();
-    }
-
-    final fontSizeChanged = option.fontSize != _option.fontSize;
-    final strokeChanged = option.showStroke != _option.showStroke;
-    _option = option;
-    _controller.option = _option;
-    _minFrameIntervalMs = _frameIntervalFor(_option.frameRate);
-
-    if (fontSizeChanged) {
-      _cachedFontSize = -1;
-    }
-    if (fontSizeChanged || strokeChanged) {
-      for (final list in [
-        _scrollDanmakuItems,
-        _topDanmakuItems,
-        _bottomDanmakuItems,
-        _specialDanmakuItems,
-      ]) {
-        for (final item in list) {
-          item.paragraph = null;
-          item.strokeParagraph = null;
-        }
-      }
-    }
-
-    if (mounted) setState(() {});
-    _scrollFrame.value++;
-    _staticFrame.value++;
+    _staticDanmakuItems.refresh();
   }
 
   /// 清空弹幕
-  void clearDanmakus() {
+  void _clear() {
     if (!mounted) return;
-    _scrollDanmakuItems.clear();
-    _topDanmakuItems.clear();
-    _bottomDanmakuItems.clear();
-    _specialDanmakuItems.clear();
-    setState(() {});
-    _scrollFrame.value++;
-    _staticFrame.value++;
+    _clearDanmakus();
+    if (_ticker.isActive) {
+      // SchedulerBinding.instance.addPostFrameCallback(
+      //   (_) => _ticker.stop(),
+      // );
+    } else {
+      _tickNotifier.refresh();
+    }
   }
 
-  /// 清理循环：只做移除，不触发整树重建
-  void _startCleanupLoop() async {
-    while (mounted) {
-      await Future.delayed(const Duration(milliseconds: 250));
-      if (!mounted || !_running) continue;
-      if (_scrollDanmakuItems.isEmpty &&
-          _topDanmakuItems.isEmpty &&
-          _bottomDanmakuItems.isEmpty &&
-          _specialDanmakuItems.isEmpty) {
-        continue;
+  /// 更新弹幕设置
+  void _updateOption(DanmakuOption option) {
+    final lineHeightChanged = option.lineHeight != _option.lineHeight;
+    if (lineHeightChanged) {
+      _optionNotifier.value = option;
+      _danmakuHeight = _textPainter.height;
+      _calcTracks();
+      return;
+    }
+
+    final fontSizeChanged = option.fontSize != _option.fontSize;
+    final fontFamilyChanged = option.fontFamily != _option.fontFamily;
+
+    final clearScroll = option.hideScroll && !_option.hideScroll;
+
+    final clearParagraph = fontSizeChanged ||
+        fontFamilyChanged ||
+        option.fontWeight != _option.fontWeight ||
+        option.strokeWidth != _option.strokeWidth;
+
+    final needRestart = _ticker.isActive && clearScroll && clearParagraph;
+    if (needRestart) {
+      _lastTick = _tickNotifier.value;
+      _ticker.stop();
+    }
+
+    /// 需要隐藏弹幕时清理已有弹幕
+    if (clearScroll) {
+      for (var e in _scrollDanmakuItems) {
+        e.dispose();
       }
-      final now = _tick;
-      final staticMs = _option.duration * 1000;
-      // 滚动弹幕走完全程的耗时是 duration，留一点余量再回收
-      final scrollAlive = staticMs + 3000;
+      _scrollDanmakuItems.clear();
+    }
 
-      final before = _scrollDanmakuItems.length +
-          _topDanmakuItems.length +
-          _bottomDanmakuItems.length +
-          _specialDanmakuItems.length;
+    final clearTop = option.hideTop && !_option.hideTop;
+    final clearBottom = option.hideBottom && !_option.hideBottom;
+    final hideTopChanged = option.hideTop != _option.hideTop;
+    final hideBottomChanged = option.hideBottom != _option.hideBottom;
+    final hideScrollChanged = option.hideScroll != _option.hideScroll;
+    final hideSpecialChanged = option.hideSpecial != _option.hideSpecial;
+    final durationChanged = option.duration != _option.duration;
+    final staticDurationChanged =
+        option.staticDuration != _option.staticDuration;
+    final massiveModeChanged = option.massiveMode != _option.massiveMode;
+    if (clearTop || clearBottom) {
+      _staticDanmakuItems.removeWhere((e) {
+        final needRemove =
+            (clearTop && e.content.type == DanmakuItemType.top) ||
+                (clearBottom && e.content.type == DanmakuItemType.bottom);
+        if (needRemove) {
+          e.dispose();
+        }
+        return needRemove;
+      });
+    }
+    if (option.hideSpecial && !_option.hideSpecial) {
+      for (var e in _specialDanmakuItems) {
+        e.dispose();
+      }
+      _specialDanmakuItems.clear();
+    }
 
-      _scrollDanmakuItems
-          .removeWhere((item) => now - item.creationTime > scrollAlive);
-      _topDanmakuItems
-          .removeWhere((item) => now - item.creationTime >= staticMs);
-      _bottomDanmakuItems
-          .removeWhere((item) => now - item.creationTime >= staticMs);
-      _specialDanmakuItems.removeWhere((item) =>
-          now - item.creationTime >=
-          (item.content as SpecialDanmakuContentItem).duration);
-
-      final after = _scrollDanmakuItems.length +
-          _topDanmakuItems.length +
-          _bottomDanmakuItems.length +
-          _specialDanmakuItems.length;
-
-      if (after != before) {
-        _staticFrame.value++;
+    /// 清理已经存在的 Paragraph 缓存
+    if (clearParagraph) {
+      DmUtils.updateSelfSendPaint(_option.strokeWidth);
+      for (var item in _scrollDanmakuItems) {
+        item.dispose();
+      }
+      for (var item in _staticDanmakuItems.value) {
+        item.dispose();
+      }
+      for (var item in _specialDanmakuItems) {
+        item.dispose();
       }
     }
+
+    final areaChanged = option.area != _option.area;
+    final safeAreaChanged = option.safeArea != _option.safeArea;
+    final nonOpacityOptionChanged = clearParagraph ||
+        hideTopChanged ||
+        hideBottomChanged ||
+        hideScrollChanged ||
+        hideSpecialChanged ||
+        durationChanged ||
+        staticDurationChanged ||
+        massiveModeChanged ||
+        areaChanged ||
+        safeAreaChanged;
+    _optionNotifier.value = option;
+    if (fontSizeChanged) {
+      _danmakuHeight = _textPainter.height;
+    }
+    if (fontSizeChanged || areaChanged || safeAreaChanged) {
+      _calcTracks();
+    }
+
+    if (needRestart) {
+      _ticker.start();
+    } else if (nonOpacityOptionChanged) {
+      _tickNotifier.refresh();
+      _staticDanmakuItems.refresh();
+    }
+  }
+
+  void _syncOpacity() {
+    final opacity = _option.opacity;
+    if (opacity != _opacityNotifier.value) {
+      _opacityNotifier.value = opacity;
+    }
+  }
+
+  void _clearDanmakus() {
+    for (var e in _scrollDanmakuItems) {
+      e.dispose();
+    }
+    _scrollDanmakuItems.clear();
+    for (var e in _staticDanmakuItems.value) {
+      e.dispose();
+    }
+    _staticDanmakuItems.clear();
+    for (var e in _specialDanmakuItems) {
+      e.dispose();
+    }
+    _specialDanmakuItems.clear();
   }
 
   /// 确定滚动弹幕是否可以添加
   bool _scrollCanAddToTrack(double yPosition, double newDanmakuWidth) {
-    for (final item in _scrollDanmakuItems) {
+    for (DanmakuItem item in _scrollDanmakuItems) {
       if (item.yPosition == yPosition) {
         final existingEndPosition = item.xPosition + item.width;
+        // 首先保证进入屏幕时不发生重叠，其次保证知道移出屏幕前不与速度慢的弹幕(弹幕宽度较小)发生重叠
         if (_viewWidth - existingEndPosition < 0) {
           return false;
         }
@@ -454,100 +477,265 @@ class _DanmakuScreenState extends State<DanmakuScreen>
 
   /// 确定顶部弹幕是否可以添加
   bool _topCanAddToTrack(double yPosition) {
-    for (final item in _topDanmakuItems) {
-      if (item.yPosition == yPosition) return false;
+    for (DanmakuItem item in _staticDanmakuItems.value) {
+      if (item.content.type == DanmakuItemType.top &&
+          item.yPosition == yPosition) {
+        return false;
+      }
     }
     return true;
   }
 
   /// 确定底部弹幕是否可以添加
   bool _bottomCanAddToTrack(double yPosition) {
-    for (final item in _bottomDanmakuItems) {
-      if (item.yPosition == yPosition) return false;
+    for (DanmakuItem item in _staticDanmakuItems.value) {
+      if (item.content.type == DanmakuItemType.bottom &&
+          item.yPosition == yPosition) {
+        return false;
+      }
     }
     return true;
   }
 
+  @pragma("vm:prefer-inline")
+  void _lazyTick(int tick) {
+    // 移除屏幕外滚动弹幕
+    _scrollDanmakuItems.removeWhere((item) => item.needRemove(item.expired));
+    // 移除静态弹幕
+    _staticDanmakuItems.removeWhere((item) => item.needRemove(!item.suspend &&
+        item.drawTick != null &&
+        (tick - item.drawTick!) >= _option.staticDurationInMilliseconds));
+    // 移除高级弹幕
+    _specialDanmakuItems.removeWhere((item) => item.needRemove(item.expired));
+    // 暂停动画
+    if (_scrollDanmakuItems.isEmpty &&
+        _specialDanmakuItems.isEmpty &&
+        _staticDanmakuItems.value.isEmpty &&
+        _ticker.isActive) {
+      _lastTick = tick;
+      _ticker.stop();
+    }
+  }
+
+  void _calcTracks() {
+    _trackCount = (_viewHeight * _option.area / _danmakuHeight).floor();
+
+    /// 为字幕留出余量
+    if (_option.safeArea && _option.area == 1.0) {
+      _trackCount = _trackCount - 1;
+    }
+
+    _trackYPositions = List<double>.generate(
+        _trackCount, (i) => i * _danmakuHeight,
+        growable: false);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final height = _measureDanmakuHeight(_option.fontSize);
-
-    return LayoutBuilder(builder: (context, constraints) {
-      if (constraints.maxWidth != _viewWidth) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        /// 计算视图宽度
         _viewWidth = constraints.maxWidth;
-      }
+        final viewHeight = constraints.maxHeight;
+        if (_viewHeight != viewHeight) {
+          _viewHeight = viewHeight;
+          _calcTracks();
+        }
 
-      var trackCount = height > 0
-          ? (constraints.maxHeight * _option.area / height).floor()
-          : 0;
-      // 为字幕留出余量
-      if (_option.safeArea && _option.area == 1.0) {
-        trackCount -= 1;
-      }
-      if (trackCount < 1) trackCount = 1;
+        return ClipRect(
+          child: ValueListenableBuilder<double>(
+            valueListenable: _opacityNotifier,
+            builder: (context, opacity, child) {
+              return Opacity(opacity: opacity, child: child);
+            },
+            child: IgnorePointer(
+              child: Stack(
+                children: [
+                  RepaintBoundary.wrap(
+                    ValueListenableBuilder(
+                      valueListenable: _tickNotifier,
+                      builder: (context, value, child) {
+                        return CustomPaint(
+                          willChange: _running,
+                          painter: ScrollDanmakuPainter(
+                            length: _scrollDanmakuItems.length,
+                            danmakuItems: _scrollDanmakuItems,
+                            durationInMilliseconds:
+                                _option.durationInMilliseconds,
+                            fontSize: _option.fontSize,
+                            fontWeight: _option.fontWeight,
+                            strokeWidth: _option.strokeWidth,
+                            devicePixelRatio: devicePixelRatio,
+                            running: _running,
+                            tick: value,
+                          ),
+                          size: Size.infinite,
+                        );
+                      },
+                    ),
+                    0,
+                  ),
+                  RepaintBoundary.wrap(
+                    ValueListenableBuilder(
+                      valueListenable: _staticDanmakuItems,
+                      builder: (context, value, child) {
+                        return CustomPaint(
+                          painter: StaticDanmakuPainter(
+                            length: value.length,
+                            danmakuItems: value,
+                            staticDurationInMilliseconds:
+                                _option.staticDurationInMilliseconds,
+                            fontSize: _option.fontSize,
+                            fontWeight: _option.fontWeight,
+                            strokeWidth: _option.strokeWidth,
+                            devicePixelRatio: devicePixelRatio,
+                            tick: _tickNotifier.value,
+                          ),
+                          size: Size.infinite,
+                        );
+                      },
+                    ),
+                    1,
+                  ),
+                  RepaintBoundary.wrap(
+                    IgnorePointer(
+                        child: ValueListenableBuilder(
+                      valueListenable: _tickNotifier, // 与滚动弹幕共用控制器
+                      builder: (context, value, child) {
+                        return CustomPaint(
+                          willChange: _running,
+                          painter: SpecialDanmakuPainter(
+                            length: _specialDanmakuItems.length,
+                            danmakuItems: _specialDanmakuItems,
+                            fontSize: _option.fontSize,
+                            fontWeight: _option.fontWeight,
+                            strokeWidth: _option.strokeWidth,
+                            devicePixelRatio: devicePixelRatio,
+                            running: _running,
+                            tick: value,
+                          ),
+                          size: Size.infinite,
+                        );
+                      },
+                    )),
+                    2,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 
-      if (trackCount != _trackCount || _trackYPositions.length != trackCount) {
-        _trackCount = trackCount;
-        _trackYPositions.clear();
-        for (var i = 0; i < _trackCount; i++) {
-          _trackYPositions.add(i * height);
+  Iterable<DanmakuItem<T>> hitDanmaku(
+      List<DanmakuItem<T>> danmakuItems, Offset position) sync* {
+    if (danmakuItems.isNotEmpty) {
+      final dy = position.dy;
+      for (var i in danmakuItems.reversed) {
+        final double danmakuY0;
+        final double danmakuY1;
+        if (i.content.type == DanmakuItemType.bottom) {
+          danmakuY1 = _viewHeight - i.yPosition;
+          danmakuY0 = danmakuY1 - i.height;
+        } else {
+          assert(i.content.type != DanmakuItemType.special);
+          danmakuY0 = i.yPosition;
+          danmakuY1 = danmakuY0 + i.height;
+        }
+
+        if (danmakuY0 <= dy && dy <= danmakuY1) {
+          final dx = position.dx;
+          if (i.xPosition <= dx && dx <= i.xPosition + i.width) {
+            yield i;
+          }
         }
       }
+    }
+  }
 
-      Widget content = Stack(children: [
-        RepaintBoundary(
-          child: CustomPaint(
-            painter: ScrollDanmakuPainter(
-              repaint: _scrollFrame,
-              scrollDanmakuItems: _scrollDanmakuItems,
-              danmakuDurationInSeconds: _option.duration,
-              fontSize: _option.fontSize,
-              fontWeight: _option.fontWeight,
-              showStroke: _option.showStroke,
-              danmakuHeight: height,
-              running: _running,
-              stopwatch: _stopwatch,
-            ),
-            child: const SizedBox.expand(),
-          ),
-        ),
-        RepaintBoundary(
-          child: CustomPaint(
-            painter: StaticDanmakuPainter(
-              repaint: _staticFrame,
-              topDanmakuItems: _topDanmakuItems,
-              buttomDanmakuItems: _bottomDanmakuItems,
-              fontSize: _option.fontSize,
-              fontWeight: _option.fontWeight,
-              showStroke: _option.showStroke,
-              danmakuHeight: height,
-            ),
-            child: const SizedBox.expand(),
-          ),
-        ),
-        RepaintBoundary(
-          child: CustomPaint(
-            painter: SpecialDanmakuPainter(
-              repaint: _scrollFrame,
-              specialDanmakuItems: _specialDanmakuItems,
-              fontSize: _option.fontSize,
-              fontWeight: _option.fontWeight,
-              running: _running,
-              stopwatch: _stopwatch,
-            ),
-            child: const SizedBox.expand(),
-          ),
-        ),
-      ]);
+  DanmakuItem<T>? hitSingleDanmaku(
+      List<DanmakuItem<T>> danmakuItems, Offset position) {
+    if (danmakuItems.isNotEmpty) {
+      final dy = position.dy;
+      for (var i in danmakuItems.reversed) {
+        final double danmakuY0;
+        final double danmakuY1;
+        if (i.content.type == DanmakuItemType.bottom) {
+          danmakuY1 = _viewHeight - i.yPosition;
+          danmakuY0 = danmakuY1 - i.height;
+        } else {
+          assert(i.content.type != DanmakuItemType.special);
+          danmakuY0 = i.yPosition;
+          danmakuY1 = danmakuY0 + i.height;
+        }
 
-      // opacity 为 1 时不包 Opacity，避免整层 saveLayer
-      if (_option.opacity < 0.999) {
-        content = Opacity(opacity: _option.opacity, child: content);
+        if (danmakuY0 <= dy && dy <= danmakuY1) {
+          final dx = position.dx;
+          if (i.xPosition <= dx && dx <= i.xPosition + i.width) {
+            return i;
+          }
+        }
       }
+    }
+    return null;
+  }
 
-      return ClipRect(
-        child: IgnorePointer(child: content),
-      );
-    });
+  Iterable<DanmakuItem<T>> findDanmaku(Offset pos) =>
+      hitDanmaku(_staticDanmakuItems.value, pos)
+          .followedBy(hitDanmaku(_scrollDanmakuItems, pos));
+
+  DanmakuItem<T>? findSingleDanmaku(Offset pos) =>
+      hitSingleDanmaku(_staticDanmakuItems.value, pos) ??
+      hitSingleDanmaku(_scrollDanmakuItems, pos);
+}
+
+class ListValueNotifier<T> extends ValueNotifier<List<T>> {
+  ListValueNotifier(super.value);
+
+  void add(T item) {
+    value.add(item);
+    notifyListeners();
+  }
+
+  void clear() {
+    if (value.isNotEmpty) {
+      value.clear();
+      notifyListeners();
+    }
+  }
+
+  void removeWhere(bool Function(T element) test) {
+    if (value.removeWhereUnsafe(test)) {
+      notifyListeners();
+    }
+  }
+}
+
+extension ValueNotifierExt<T> on ValueNotifier<T> {
+  @pragma("vm:prefer-inline")
+  void refresh() {
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    notifyListeners();
+  }
+}
+
+extension<E> on List<E> {
+  bool removeWhereUnsafe(bool Function(E) test) {
+    int write = 0;
+    final length = this.length;
+    for (int read = 0; read < length; read++) {
+      final element = this[read];
+      if (!test(element)) {
+        if (write < read) this[write] = element;
+        write++;
+      }
+    }
+    if (length != write) {
+      this.length = write;
+      return true;
+    }
+    return false;
   }
 }

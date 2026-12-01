@@ -659,12 +659,12 @@ Widget buildDanmuView(VideoState videoState, LiveRoomController controller) {
               .clamp(0.2, 0.6)
               .toDouble()
           : AppSettingsController.instance.danmuArea.value,
-      duration: AppSettingsController.instance.danmuSpeed.value.toInt(),
+      duration: AppSettingsController.instance.danmuSpeed.value,
       opacity: AppSettingsController.instance.danmuOpacity.value,
       //strokeWidth: AppSettingsController.instance.danmuStrokeWidth.value,
       fontWeight: AppSettingsController.instance.danmuFontWeight.value,
-      // 描边是二次绘制，关掉能明显降 CPU
-      showStroke: !powerSave,
+      // 描边只在生成弹幕纹理时画一次，之后是贴图，成本很低
+      strokeWidth: powerSave ? 0.0 : 1.5,
       massiveMode: false,
       safeArea: !powerSave,
     ),

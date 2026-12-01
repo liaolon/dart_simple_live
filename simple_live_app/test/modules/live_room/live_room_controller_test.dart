@@ -23,12 +23,21 @@ void main() {
     var resumeCount = 0;
 
     controller.initDanmakuController(
-      DanmakuController(
-        onAddDanmaku: (_) {},
-        onUpdateOption: (_) {},
-        onPause: () => pauseCount++,
-        onResume: () => resumeCount++,
-        onClear: () => clearCount++,
+      DanmakuController<dynamic>(
+        addDanmaku: (_) {},
+        updateOption: (_) {},
+        pause: () => pauseCount++,
+        resume: () => resumeCount++,
+        clear: () => clearCount++,
+        getOption: () => const DanmakuOption(),
+        isRunning: () => true,
+        findDanmaku: (_) => <DanmakuItem<dynamic>>[],
+        findSingleDanmaku: (_) => null,
+        getViewWidth: () => 0,
+        getViewHeight: () => 0,
+        scrollDanmaku: <DanmakuItem<dynamic>>[],
+        staticDanmaku: <DanmakuItem<dynamic>>[],
+        specialDanmaku: <DanmakuItem<dynamic>>[],
       ),
     );
 
