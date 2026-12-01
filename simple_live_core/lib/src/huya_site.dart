@@ -388,6 +388,9 @@ class HuyaSite implements LiveSite {
     var topSid = roomInfo["topSid"];
     var subSid = roomInfo["subSid"];
 
+    var startTime =
+        int.tryParse(tLiveInfo["iStartTime"]?.toString() ?? "0") ?? 0;
+
     return LiveRoomDetail(
       cover: tLiveInfo["sScreenshot"].toString(),
       online: tLiveInfo["lTotalCount"],
@@ -411,6 +414,7 @@ class HuyaSite implements LiveSite {
         subSid: subSid ?? 0,
       ),
       url: "https://www.huya.com/$roomId",
+      showTime: startTime > 0 ? startTime.toString() : null,
     );
   }
 
