@@ -271,6 +271,37 @@ class LiveRoomPage extends GetView<LiveRoomController> {
           // 自己实现
           wakelock: false,
         ),
+        // 断流重连提示：以前重连在后台静默进行，画面停住却没有任何反馈
+        Obx(() {
+          var tip = controller.reconnectTip.value;
+          if (tip == null) {
+            return const SizedBox.shrink();
+          }
+          return Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              decoration: BoxDecoration(
+                color: Colors.black.withAlpha(170),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 12),
+                  Text(
+                    tip,
+                    style: const TextStyle(fontSize: 14, color: Colors.white),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }),
         Obx(
           () => Visibility(
             visible: !controller.liveStatus.value,

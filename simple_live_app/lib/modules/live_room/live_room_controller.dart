@@ -481,8 +481,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       await player.open(Playlist(mediaList, index: openIndex));
     });
 
-    // 成功加载：重置断流重连计数
+    // 成功加载：重置断流重连计数并清掉提示
     _reconnectAttempts = 0;
+    reconnectTip.value = null;
 
     // 地址是带时效的，开始监测卡顿
     startStallWatchdog();
@@ -507,8 +508,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       if (!liveStatus.value || isBackground || _refreshingPlayUrl) {
         return;
       }
-      // 暂停时不检测
-      if (!player.state.playing) {
+      // 直播没有「暂停」入口：playing=false 往往就是断流/解码停了，
+      // 原来在这里直接 return 会让看门狗在断流后永久失效。
+      if (_playerBusy) {
         return;
       }
       final position = player.state.position;
@@ -523,7 +525,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       }
       _stallTick = 0;
       Log.d("播放卡住，重新获取播放地址");
-      refreshPlayUrl();
+      reconnectTip.value = "画面停止，正在重新连接…";
+      refreshPlayUrl(force: true).then((ok) {
+        if (ok) {
+          reconnectTip.value = null;
+        }
+      });
     });
   }
 
@@ -542,14 +549,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   static const int _refreshCooldownSeconds = 60;
   DateTime _lastRefreshTime = DateTime.fromMillisecondsSinceEpoch(0);
 
-  Future<void> refreshPlayUrl({bool force = false}) async {
+  Future<bool> refreshPlayUrl({bool force = false}) async {
     if (_refreshingPlayUrl) {
-      return;
+      return false;
     }
     var now = DateTime.now();
     if (!force &&
         now.difference(_lastRefreshTime).inSeconds < _refreshCooldownSeconds) {
-      return;
+      return false;
     }
     _lastRefreshTime = now;
     _refreshingPlayUrl = true;
@@ -562,7 +569,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
           .timeout(const Duration(seconds: 15));
       if (playUrl.urls.isEmpty) {
         Log.d("重新获取播放地址失败");
-        return;
+        return false;
       }
       // 尽量停留在原来的线路上
       var lineIndex = currentLineIndex;
@@ -574,8 +581,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       currentLineIndex = lineIndex;
       mediaErrorRetryCount = 0;
       await initPlaylist();
+      return true;
     } catch (e) {
       Log.logPrint(e);
+      return false;
     } finally {
       _refreshingPlayUrl = false;
     }
@@ -625,35 +634,54 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 断流重连次数（成功加载后清零）
   int _reconnectAttempts = 0;
 
+  /// 断流重连时的界面提示（null = 正常）
+  final reconnectTip = RxnString();
+
   /// 直播流被服务端断开（地址过期、CDN 断长连接）时 mpv 会报 completed，
   /// 这不等于主播下播。先问一遍接口：还在播就重新拉地址重连。
   /// 返回 true 表示「已经处理」（重连中，或已确认下播）。
   Future<bool> _tryReconnect(String reason) async {
-    if (_reconnectAttempts >= 5) {
-      Log.d("$reason：重连次数已用尽");
-      return false;
+    // 循环重试：原来只试一次 refreshPlayUrl，失败就彻底放弃，
+    // 画面于是永久停在最后一帧且没有任何提示。
+    while (_reconnectAttempts < 5 && liveStatus.value) {
+      _reconnectAttempts++;
+      var waitSeconds = _reconnectAttempts * 2;
+      reconnectTip.value = "连接中断，正在第 $_reconnectAttempts 次重连…";
+      Log.d("$reason：第 $_reconnectAttempts 次重连（${waitSeconds}s 后）");
+      await Future.delayed(Duration(seconds: waitSeconds));
+      if (!liveStatus.value) {
+        reconnectTip.value = null;
+        return true;
+      }
+
+      // 每隔一次确认房间是否还在播（接口慢，不每次都问）
+      if (_reconnectAttempts == 1 || _reconnectAttempts == 3) {
+        var stillLive = true;
+        try {
+          var detailNow = await site.liveSite
+              .getRoomDetail(roomId: roomId)
+              .timeout(const Duration(seconds: 6));
+          stillLive = detailNow.status;
+        } catch (e) {
+          // 接口不通时按「仍在直播」处理，交给重连去试
+          Log.logPrint(e);
+        }
+        if (!stillLive) {
+          Log.d("$reason：接口确认房间已下播");
+          reconnectTip.value = null;
+          liveStatus.value = false;
+          return true;
+        }
+      }
+
+      if (await refreshPlayUrl(force: true)) {
+        reconnectTip.value = null;
+        return true;
+      }
     }
-    var stillLive = true;
-    try {
-      var detailNow = await site.liveSite
-          .getRoomDetail(roomId: roomId)
-          .timeout(const Duration(seconds: 6));
-      stillLive = detailNow.status;
-    } catch (e) {
-      // 接口不通时按「仍在直播」处理，交给重连去试
-      Log.logPrint(e);
-    }
-    if (!stillLive) {
-      Log.d("$reason：接口确认房间已下播");
-      liveStatus.value = false;
-      return true;
-    }
-    _reconnectAttempts++;
-    var waitSeconds = _reconnectAttempts * 2;
-    Log.d("$reason：第 $_reconnectAttempts 次重连（${waitSeconds}s 后）");
-    await Future.delayed(Duration(seconds: waitSeconds));
-    await refreshPlayUrl(force: true);
-    return true;
+    reconnectTip.value = null;
+    Log.d("$reason：重连次数已用尽");
+    return false;
   }
 
   int mediaErrorRetryCount = 0;
