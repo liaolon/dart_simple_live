@@ -483,6 +483,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
     // 成功加载：重置断流重连计数并清掉提示
     _reconnectAttempts = 0;
+    _stopSlowReconnect();
     reconnectTip.value = null;
 
     // 地址是带时效的，开始监测卡顿
@@ -621,9 +622,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
 
     Log.d("播放结束");
-    // 遍历线路，如果全部链接都断开就是直播结束了
+    // 「线路全断」不等于主播下播：先切下一条线路；已经是最后一条就转
+    // 后台慢速重连。原来这里直接把 liveStatus 置 false，看门狗
+    // （startStallWatchdog 里判 liveStatus）会一起失效，画面于是永久
+    // 停在最后一帧、声音消失，只剩弹幕在走——用户看到的正是这个现象。
     if (playUrls.length - 1 == currentLineIndex) {
-      liveStatus.value = false;
+      _startSlowReconnect("播放结束");
     } else {
       changePlayLine(currentLineIndex + 1);
 
@@ -684,6 +688,67 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     return false;
   }
 
+  /// 快速重试用尽后的后台慢速重连。
+  /// 直播源（CDN 断长连接、地址过期、网络抖动）常在一两分钟内自行恢复，
+  /// 此时既不置 liveStatus=false（否则看门狗一起失效），也不再打扰用户，
+  /// 只每 15 秒静默尝试一次，成功即恢复播放。
+  Timer? _slowReconnectTimer;
+  int _slowReconnectTicks = 0;
+
+  void _startSlowReconnect(String reason) {
+    if (_slowReconnectTimer != null) {
+      return;
+    }
+    _slowReconnectTicks = 0;
+    reconnectTip.value = "连接中断，正在后台重试…";
+    _slowReconnectTimer =
+        Timer.periodic(const Duration(seconds: 15), (timer) async {
+      if (!liveStatus.value) {
+        timer.cancel();
+        _slowReconnectTimer = null;
+        reconnectTip.value = null;
+        return;
+      }
+      // 上一轮还没结束就跳过，避免叠加打开播放器
+      if (_refreshingPlayUrl || _playerBusy) {
+        return;
+      }
+      _slowReconnectTicks++;
+      // 每 4 次（约 1 分钟）问一次接口，确认主播是不是真的下播了
+      if (_slowReconnectTicks % 4 == 0) {
+        try {
+          var detailNow = await site.liveSite
+              .getRoomDetail(roomId: roomId)
+              .timeout(const Duration(seconds: 6));
+          if (!detailNow.status) {
+            Log.d("$reason：接口确认房间已下播");
+            timer.cancel();
+            _slowReconnectTimer = null;
+            reconnectTip.value = null;
+            liveStatus.value = false;
+            return;
+          }
+        } catch (e) {
+          Log.logPrint(e);
+        }
+      }
+      Log.d("$reason：后台第 $_slowReconnectTicks 次重连");
+      if (await refreshPlayUrl(force: true)) {
+        timer.cancel();
+        _slowReconnectTimer = null;
+        reconnectTip.value = null;
+        _reconnectAttempts = 0;
+        Log.d("$reason：后台重连成功");
+      }
+    });
+  }
+
+  void _stopSlowReconnect() {
+    _slowReconnectTimer?.cancel();
+    _slowReconnectTimer = null;
+    _slowReconnectTicks = 0;
+  }
+
   int mediaErrorRetryCount = 0;
   @override
   void mediaError(String error) async {
@@ -710,6 +775,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (playUrls.length - 1 == currentLineIndex) {
       errorMsg.value = "播放失败";
       SmartDialog.showToast("播放失败:$error");
+      // 同样不置 liveStatus=false：线路全失败不代表下播，
+      // 交给后台慢速重连继续尝试，避免画面永久冻结。
+      _startSlowReconnect("播放失败");
     } else {
       //currentLineIndex += 1;
       //setPlayer();
@@ -1285,6 +1353,7 @@ ${error?.stackTrace}''');
     scrollController.removeListener(scrollListener);
     autoExitTimer?.cancel();
     stopStallWatchdog();
+    _stopSlowReconnect();
 
     liveDanmaku.stop();
     danmakuController = null;
